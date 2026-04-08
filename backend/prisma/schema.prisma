@@ -1,0 +1,206 @@
+// Prisma Schema — Call Center Bookkeeping (v2)
+// Aligned with exact business requirements
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// ── Enums ─────────────────────────────────────────────────────────────────────
+
+enum Role {
+  super_admin
+  admin
+  agent
+  viewer
+}
+
+/// Sales lifecycle status — controls commission calculations
+enum SaleStatus {
+  SALE_MADE               // Initial entry
+  INSTALLED_PENDING       // Installed, payment awaiting
+  INSTALLED_PAID          // Installed and payment confirmed
+  CANCELLED_BEFORE_INSTALL // Cancelled before install — no payout
+  CHARGEBACK              // Cancelled after install — clawback
+}
+
+/// Payment tracking status — separate from sales status
+enum PaymentStatus {
+  RECEIVED
+  PENDING
+  CHARGEBACK
+}
+
+enum AuditAction {
+  CREATE
+  UPDATE
+  DELETE
+  APPROVE
+  REJECT
+  LOGIN
+  LOGOUT
+}
+
+// ── Models ────────────────────────────────────────────────────────────────────
+
+model User {
+  id           String   @id @default(uuid())
+  name         String
+  email        String   @unique
+  passwordHash String   @map("password_hash")
+  role         Role     @default(agent)
+  isActive     Boolean  @default(true) @map("is_active")
+  createdAt    DateTime @default(now()) @map("created_at")
+  updatedAt    DateTime @updatedAt @map("updated_at")
+
+  salesHistory      SalesHistory[]    @relation("ChangedBy")
+  approvedHistory   SalesHistory[]    @relation("ApprovedBy")
+  createdSales      Sale[]            @relation("SaleCreatedBy")
+  modifiedSales     Sale[]            @relation("SaleModifiedBy")
+  editRequests      EditRequest[]     @relation("EditRequestedBy")
+  reviewedRequests  EditRequest[]     @relation("EditReviewedBy")
+  auditLogs         AuditLog[]
+  notifications     Notification[]
+
+  @@map("users")
+}
+
+model Provider {
+  id          String   @id @default(uuid())
+  name        String   @unique
+  contactInfo Json?    @map("contact_info")
+  createdAt   DateTime @default(now()) @map("created_at")
+
+  sales Sale[]
+
+  @@map("providers")
+}
+
+/// Core sales/bookkeeping record — 1 row = 1 order/sale
+model Sale {
+  id              String        @id @default(uuid())
+
+  /// Sales lifecycle status
+  status          SaleStatus    @default(SALE_MADE)
+
+  /// Payment lifecycle status (separate from sales status)
+  paymentStatus   PaymentStatus @default(PENDING) @map("payment_status")
+
+  commission      Decimal       @db.Decimal(10, 2)
+  date            DateTime      @db.Date
+
+  agentName       String        @map("agent_name")
+  customerName    String        @map("customer_name")
+
+  /// FK to providers table for normalized lookups
+  providerId      String        @map("provider_id")
+
+  /// Revenue Generating Units
+  rgus            Int           @default(0)
+
+  orderNumber     String        @unique @map("order_number")
+  accountNumber   String        @map("account_number")
+  referenceNumber String?       @map("reference_number")
+  portalInfo      String?       @map("portal_info") @db.Text
+
+  /// Edit restriction: freely editable until this timestamp
+  editableUntil   DateTime      @map("editable_until")
+
+  /// Admin approval flag — set to false when edit submitted after 24h lock
+  isApprovedEdit  Boolean       @default(true) @map("is_approved_edit")
+
+  isDeleted       Boolean       @default(false) @map("is_deleted")
+  createdAt       DateTime      @default(now()) @map("created_at")
+  updatedAt       DateTime      @updatedAt @map("updated_at")
+
+  createdById      String       @map("created_by")
+  lastModifiedById String?      @map("last_modified_by")
+
+  provider        Provider      @relation(fields: [providerId], references: [id])
+  createdBy       User          @relation("SaleCreatedBy", fields: [createdById], references: [id])
+  lastModifiedBy  User?         @relation("SaleModifiedBy", fields: [lastModifiedById], references: [id])
+
+  salesHistory    SalesHistory[]
+  editRequests    EditRequest[]
+  auditLogs       AuditLog[]
+
+  @@map("sales")
+}
+
+/// Append-only change log for every sale modification
+/// Every change MUST be logged here
+model SalesHistory {
+  id              String    @id @default(uuid())
+  saleId          String    @map("sale_id")
+  oldValue        Json      @map("old_value")       // Full snapshot of changed fields before
+  newValue        Json      @map("new_value")       // Full snapshot of changed fields after
+  changedById     String    @map("changed_by")
+  changedAt       DateTime  @default(now()) @map("changed_at")
+  approvedByAdmin Boolean   @default(false) @map("approved_by_admin")
+  approvedById    String?   @map("approved_by")
+  approvedAt      DateTime? @map("approved_at")
+  notes           String?   @db.Text
+
+  sale         Sale  @relation(fields: [saleId], references: [id])
+  changedBy    User  @relation("ChangedBy", fields: [changedById], references: [id])
+  approvedBy   User? @relation("ApprovedBy", fields: [approvedById], references: [id])
+
+  // Immutable — no updatedAt
+  @@map("sales_history")
+}
+
+/// Edit requests submitted after 24h lock window
+model EditRequest {
+  id              String    @id @default(uuid())
+  saleId          String    @map("sale_id")
+  requestedById   String    @map("requested_by")
+  fieldsToChange  Json      @map("fields_to_change")  // { field: { oldValue, newValue } }
+  justification   String    @db.Text
+  status          String    @default("pending")        // pending | approved | rejected | expired
+  reviewedById    String?   @map("reviewed_by")
+  reviewerComment String?   @map("reviewer_comment") @db.Text
+  createdAt       DateTime  @default(now()) @map("created_at")
+  reviewedAt      DateTime? @map("reviewed_at")
+
+  sale        Sale  @relation(fields: [saleId], references: [id])
+  requestedBy User  @relation("EditRequestedBy", fields: [requestedById], references: [id])
+  reviewedBy  User? @relation("EditReviewedBy", fields: [reviewedById], references: [id])
+
+  @@map("edit_requests")
+}
+
+/// System-wide audit log (login, delete, approve, etc.)
+model AuditLog {
+  id            String      @id @default(uuid())
+  saleId        String?     @map("sale_id")
+  action        AuditAction
+  fieldName     String?     @map("field_name")
+  oldValue      String?     @map("old_value") @db.Text
+  newValue      String?     @map("new_value") @db.Text
+  performedById String      @map("performed_by")
+  ipAddress     String?     @map("ip_address")
+  createdAt     DateTime    @default(now()) @map("created_at")
+
+  sale        Sale? @relation(fields: [saleId], references: [id])
+  performedBy User  @relation(fields: [performedById], references: [id])
+
+  @@map("audit_logs")
+}
+
+model Notification {
+  id          String   @id @default(uuid())
+  userId      String   @map("user_id")
+  type        String
+  message     String
+  referenceId String?  @map("reference_id")
+  isRead      Boolean  @default(false) @map("is_read")
+  createdAt   DateTime @default(now()) @map("created_at")
+
+  user User @relation(fields: [userId], references: [id])
+
+  @@map("notifications")
+}
